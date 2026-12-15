@@ -1,0 +1,513 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve canonical repo root even when invoked via symlink
+SOURCE="${BASH_SOURCE[0]}"
+while [ -h "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+REPO_ROOT="$(cd -P "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd)"
+SKILLS_DIR="$REPO_ROOT/skills"
+TEMPLATE_DIR="$REPO_ROOT/templates/skill-template"
+MANIFEST_FILE=".skill-source"
+
+usage() {
+  cat <<'EOF'
+Usage: skills <command> [args] [options]
+
+Commands:
+  list                                 List all skills in the library
+  validate [name]                      Validate frontmatter, naming, and relative links
+  link <name|--all> [options]          Symlink skill(s) into a target directory (default: opencode-global)
+  install <name|--all> [options]       Copy (vendor) skill(s) with .skill-source version metadata (default: opencode-project)
+  update <name|--all> [options]        Update vendored skill(s) from the library (checks for local drift)
+  pull <name> [options]                Copy a skill from a target back into the library for version control
+  status [options]                     Show installed/linked skills and detect upstream or local drift
+  new <name>                           Scaffold a new skill from templates/skill-template
+
+Options:
+  --target <preset>   Target preset:
+                        opencode-global  (~/.config/opencode/skills)
+                        opencode-project (<project>/.opencode/skills)
+                        agents-global    (~/.agents/skills)
+                        agents-project   (<project>/.agents/skills)
+                        claude-global    (~/.claude/skills)
+                        claude-project   (<project>/.claude/skills)
+  --project <dir>     Project root for *-project presets (defaults to current directory)
+  --dest <dir>        Explicit destination directory (overrides --target)
+  --ref <git-ref>     Install/update from a specific git tag, commit SHA, or branch (via git archive)
+  --force             Overwrite existing files / ignore local drift
+  --all               Apply command to all skills in the library
+  -h, --help          Show this help
+EOF
+}
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+hash_cmd() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum
+  else
+    die "neither shasum nor sha256sum found in PATH"
+  fi
+}
+
+# Deterministic content hash of a skill directory (excluding .skill-source and .DS_Store)
+dir_hash() {
+  local dir="$1"
+  (
+    cd "$dir"
+    find . -type f ! -name "$MANIFEST_FILE" ! -name ".DS_Store" | LC_ALL=C sort | while IFS= read -r rel; do
+      printf '%s\n' "$rel"
+      hash_cmd < "$rel" | awk '{print $1}'
+    done | hash_cmd | awk '{print $1}'
+  )
+}
+
+git_commit() {
+  if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    local rev dirty=""
+    rev="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "uncommitted")"
+    if [ -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" ]; then
+      dirty="-dirty"
+    fi
+    echo "${rev}${dirty}"
+  else
+    echo "nogit"
+  fi
+}
+
+resolve_dest() {
+  local target="$1"
+  local project="$2"
+  local dest="$3"
+
+  if [ -n "$dest" ]; then
+    echo "$dest"
+    return
+  fi
+
+  case "$target" in
+    opencode-global)  echo "$HOME/.config/opencode/skills" ;;
+    opencode-project) echo "${project%/}/.opencode/skills" ;;
+    agents-global)    echo "$HOME/.agents/skills" ;;
+    agents-project)   echo "${project%/}/.agents/skills" ;;
+    claude-global)    echo "$HOME/.claude/skills" ;;
+    claude-project)   echo "${project%/}/.claude/skills" ;;
+    *) die "unknown target preset: $target" ;;
+  esac
+}
+
+frontmatter_field() {
+  local file="$1"
+  local field="$2"
+  awk -v key="$field" '
+    NR == 1 && /^---[[:space:]]*$/ { in_fm = 1; next }
+    in_fm && /^---[[:space:]]*$/ { exit }
+    in_fm {
+      if ($0 ~ "^" key ":[[:space:]]*") {
+        sub("^" key ":[[:space:]]*", "")
+        gsub(/^["'\'']|["'\'']$/, "")
+        print
+        exit
+      }
+    }
+  ' "$file"
+}
+
+all_skills() {
+  if [ ! -d "$SKILLS_DIR" ]; then
+    return
+  fi
+  find "$SKILLS_DIR" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort | while IFS= read -r d; do
+    if [ -f "$d/SKILL.md" ]; then
+      basename "$d"
+    fi
+  done
+}
+
+cmd_list() {
+  local found=0
+  while IFS= read -r name; do
+    [ -z "$name" ] && continue
+    found=1
+    local desc refs
+    desc="$(frontmatter_field "$SKILLS_DIR/$name/SKILL.md" "description")"
+    refs="$(find "$SKILLS_DIR/$name" -type f ! -name "SKILL.md" ! -name ".DS_Store" | wc -l | tr -d ' ')"
+    printf "%-22s (%s extra files)\n  %s\n" "$name" "$refs" "$desc"
+  done < <(all_skills)
+
+  if [ "$found" -eq 0 ]; then
+    echo "No skills found in $SKILLS_DIR"
+  fi
+}
+
+validate_one() {
+  local name="$1"
+  local dir="$SKILLS_DIR/$name"
+  local file="$dir/SKILL.md"
+  local errors=0
+
+  if [ ! -f "$file" ]; then
+    echo "FAIL [$name]: missing SKILL.md"
+    return 1
+  fi
+
+  local fm_name fm_desc
+  fm_name="$(frontmatter_field "$file" "name")"
+  fm_desc="$(frontmatter_field "$file" "description")"
+
+  if [ -z "$fm_name" ]; then
+    echo "FAIL [$name]: missing 'name' in YAML frontmatter"
+    errors=1
+  elif [ "$fm_name" != "$name" ]; then
+    echo "FAIL [$name]: frontmatter name '$fm_name' does not match folder '$name'"
+    errors=1
+  fi
+
+  if [ -z "$fm_desc" ]; then
+    echo "FAIL [$name]: missing 'description' in YAML frontmatter"
+    errors=1
+  fi
+
+  # Check backticked relative paths under references/, scripts/, assets/
+  while IFS= read -r rel; do
+    [ -z "$rel" ] && continue
+    # Skip placeholder/glob paths containing <, >, *, or ...
+    case "$rel" in
+      *"<"*|*">"*|*"*"*|*"..."*) continue ;;
+    esac
+    if [ ! -e "$dir/$rel" ]; then
+      echo "FAIL [$name]: referenced path not found: $rel"
+      errors=1
+    fi
+  done < <(grep -oE '`(references|scripts|assets)/[^`]+`' "$file" | tr -d '`' | sort -u || true)
+
+  if [ "$errors" -eq 0 ]; then
+    echo "OK   [$name]"
+    return 0
+  fi
+  return 1
+}
+
+cmd_validate() {
+  local target_name="${1:-}"
+  local failed=0
+
+  if [ -n "$target_name" ]; then
+    validate_one "$target_name" || failed=1
+  else
+    while IFS= read -r name; do
+      [ -z "$name" ] && continue
+      validate_one "$name" || failed=1
+    done < <(all_skills)
+  fi
+
+  exit "$failed"
+}
+
+write_manifest() {
+  local dest_skill_dir="$1"
+  local name="$2"
+  local hash="$3"
+  local commit="$4"
+  local ref="${5:-}"
+  local source_repo
+  source_repo="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || echo "$REPO_ROOT")"
+  local ts
+  ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  cat > "$dest_skill_dir/$MANIFEST_FILE" <<EOF
+skill=$name
+source_repo=$source_repo
+git_ref=$ref
+git_commit=$commit
+sha256=$hash
+installed_at=$ts
+EOF
+}
+
+read_manifest_key() {
+  local file="$1"
+  local key="$2"
+  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
+}
+
+install_one() {
+  local name="$1"
+  local dest="$2"
+  local force="$3"
+  local mode="$4" # install | update
+  local ref="${5:-}"
+
+  local src="" tmp_dir="" commit=""
+  local dst="$dest/$name"
+
+  if [ -n "$ref" ]; then
+    git -C "$REPO_ROOT" rev-parse --verify "${ref}^{commit}" >/dev/null 2>&1 \
+      || die "unknown git ref: $ref"
+    git -C "$REPO_ROOT" cat-file -e "${ref}:skills/${name}/SKILL.md" 2>/dev/null \
+      || die "skill '$name' not found at ref '$ref'"
+    commit="$(git -C "$REPO_ROOT" rev-parse --short "${ref}^{commit}")"
+    tmp_dir="$(mktemp -d)"
+    git -C "$REPO_ROOT" archive "$ref" -- "skills/$name" | tar -x -C "$tmp_dir"
+    src="$tmp_dir/skills/$name"
+  else
+    src="$SKILLS_DIR/$name"
+    [ -d "$src" ] || die "skill not found in library: $name"
+    commit="$(git_commit)"
+  fi
+
+  mkdir -p "$dest"
+
+  if [ -L "$dst" ]; then
+    if [ "$force" -eq 1 ]; then
+      rm "$dst"
+    else
+      [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
+      die "$dst is a symlink (use --force to replace with vendored copy)"
+    fi
+  elif [ -d "$dst" ]; then
+    if [ "$mode" = "install" ] && [ "$force" -ne 1 ]; then
+      [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
+      die "$dst already exists (use 'update' or pass --force)"
+    fi
+    if [ -f "$dst/$MANIFEST_FILE" ] && [ "$force" -ne 1 ]; then
+      local recorded current
+      recorded="$(read_manifest_key "$dst/$MANIFEST_FILE" "sha256")"
+      current="$(dir_hash "$dst")"
+      if [ "$recorded" != "$current" ]; then
+        [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
+        die "$dst has local modifications (run 'pull $name' first or pass --force)"
+      fi
+    elif [ ! -f "$dst/$MANIFEST_FILE" ] && [ "$force" -ne 1 ]; then
+      [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
+      die "$dst exists without $MANIFEST_FILE manifest (pass --force to overwrite)"
+    fi
+    rm -rf "$dst"
+  fi
+
+  cp -R "$src" "$dst"
+  local hash
+  hash="$(dir_hash "$src")"
+  [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
+  write_manifest "$dst" "$name" "$hash" "$commit" "$ref"
+  if [ -n "$ref" ]; then
+    echo "${mode}: $name -> $dst (ref=$ref, commit=$commit, sha256=${hash:0:12})"
+  else
+    echo "${mode}: $name -> $dst (commit=$commit, sha256=${hash:0:12})"
+  fi
+}
+
+link_one() {
+  local name="$1"
+  local dest="$2"
+  local force="$3"
+
+  local src="$SKILLS_DIR/$name"
+  local dst="$dest/$name"
+  [ -d "$src" ] || die "skill not found in library: $name"
+
+  mkdir -p "$dest"
+
+  if [ -e "$dst" ] || [ -L "$dst" ]; then
+    if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ]; then
+      echo "linked (unchanged): $name -> $dst"
+      return
+    fi
+    if [ "$force" -eq 1 ]; then
+      rm -rf "$dst"
+    else
+      die "$dst already exists (pass --force to replace with symlink)"
+    fi
+  fi
+
+  ln -s "$src" "$dst"
+  echo "linked: $name -> $dst"
+}
+
+cmd_pull() {
+  local name="$1"
+  local dest="$2"
+  local src="$dest/$name"
+  local dst="$SKILLS_DIR/$name"
+
+  [ -n "$name" ] || die "pull requires a skill name"
+  [ -d "$src" ] || die "skill not found at $src"
+  if [ -L "$src" ]; then
+    echo "$src is already a symlink to $(readlink "$src"); nothing to pull."
+    return
+  fi
+
+  rm -rf "$dst"
+  cp -R "$src" "$dst"
+  rm -f "$dst/$MANIFEST_FILE"
+  echo "pulled: $src -> $dst"
+  validate_one "$name"
+}
+
+cmd_status() {
+  local dest="$1"
+  echo "Target: $dest"
+  if [ ! -d "$dest" ]; then
+    echo "  (directory does not exist)"
+    return
+  fi
+
+  local any=0
+  for entry in "$dest"/*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    any=1
+    local name
+    name="$(basename "$entry")"
+    local lib_dir="$SKILLS_DIR/$name"
+
+    if [ -L "$entry" ]; then
+      local target
+      target="$(readlink "$entry")"
+      if [ "$target" = "$lib_dir" ]; then
+        echo "  [linked]   $name -> library"
+      else
+        echo "  [symlink]  $name -> $target"
+      fi
+      continue
+    fi
+
+    if [ ! -d "$entry" ]; then
+      continue
+    fi
+
+    if [ ! -f "$entry/$MANIFEST_FILE" ]; then
+      echo "  [untracked] $name (no $MANIFEST_FILE)"
+      continue
+    fi
+
+    local recorded current lib_hash commit ref label
+    recorded="$(read_manifest_key "$entry/$MANIFEST_FILE" "sha256")"
+    commit="$(read_manifest_key "$entry/$MANIFEST_FILE" "git_commit")"
+    ref="$(read_manifest_key "$entry/$MANIFEST_FILE" "git_ref")"
+    label="$commit"
+    [ -n "$ref" ] && label="$ref ($commit)"
+    current="$(dir_hash "$entry")"
+
+    if [ ! -d "$lib_dir" ]; then
+      echo "  [orphan]   $name (installed from $label, missing from library)"
+      continue
+    fi
+
+    lib_hash="$(dir_hash "$lib_dir")"
+    if [ "$current" != "$recorded" ] && [ "$lib_hash" != "$recorded" ]; then
+      echo "  [diverged] $name (both local and library changed since $label)"
+    elif [ "$current" != "$recorded" ]; then
+      echo "  [modified] $name (local edits since $label — run 'pull $name')"
+    elif [ "$lib_hash" != "$recorded" ]; then
+      echo "  [outdated] $name (pinned at $label; library updated — run 'update $name')"
+    else
+      echo "  [current]  $name (matches library @ $label)"
+    fi
+  done
+
+  if [ "$any" -eq 0 ]; then
+    echo "  (no skills installed)"
+  fi
+}
+
+cmd_new() {
+  local name="$1"
+  [ -n "$name" ] || die "new requires a skill name (kebab-case)"
+  if ! printf '%s' "$name" | grep -qE '^[a-z0-9][a-z0-9-]*$'; then
+    die "skill name must be kebab-case (lowercase letters, digits, hyphens): $name"
+  fi
+  local dst="$SKILLS_DIR/$name"
+  [ ! -e "$dst" ] || die "skill already exists: $dst"
+
+  mkdir -p "$dst/references"
+  local title
+  title="$(printf '%s' "$name" | awk -F- '{for(i=1;i<=NF;i++){$i=toupper(substr($i,1,1)) substr($i,2)} print}')"
+  sed -e "s/__SKILL_NAME__/$name/g" -e "s/__SKILL_TITLE__/$title/g" \
+    "$TEMPLATE_DIR/SKILL.md" > "$dst/SKILL.md"
+  echo "created: $dst/SKILL.md"
+}
+
+main() {
+  [ $# -gt 0 ] || { usage; exit 1; }
+  local cmd="$1"; shift
+
+  local name="" all=0 target="" project="$PWD" dest="" ref="" force=0
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --target)  target="${2:-}"; shift 2 ;;
+      --project) project="${2:-}"; shift 2 ;;
+      --dest)    dest="${2:-}"; shift 2 ;;
+      --ref)     ref="${2:-}"; shift 2 ;;
+      --force)   force=1; shift ;;
+      --all)     all=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*)        die "unknown option: $1" ;;
+      *)
+        if [ -z "$name" ]; then
+          name="$1"
+        else
+          die "unexpected argument: $1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  case "$cmd" in
+    list)     cmd_list ;;
+    validate) cmd_validate "$name" ;;
+    new)      cmd_new "$name" ;;
+    link)
+      [ -n "$target" ] || target="opencode-global"
+      local resolved
+      resolved="$(resolve_dest "$target" "$project" "$dest")"
+      if [ "$all" -eq 1 ]; then
+        while IFS= read -r s; do [ -n "$s" ] && link_one "$s" "$resolved" "$force"; done < <(all_skills)
+      else
+        [ -n "$name" ] || die "link requires <name> or --all"
+        link_one "$name" "$resolved" "$force"
+      fi
+      ;;
+    install|update)
+      [ -n "$target" ] || target="opencode-project"
+      local resolved
+      resolved="$(resolve_dest "$target" "$project" "$dest")"
+      if [ "$all" -eq 1 ]; then
+        while IFS= read -r s; do [ -n "$s" ] && install_one "$s" "$resolved" "$force" "$cmd" "$ref"; done < <(all_skills)
+      else
+        [ -n "$name" ] || die "$cmd requires <name> or --all"
+        install_one "$name" "$resolved" "$force" "$cmd" "$ref"
+      fi
+      ;;
+    pull)
+      [ -n "$target" ] || target="opencode-project"
+      local resolved
+      resolved="$(resolve_dest "$target" "$project" "$dest")"
+      cmd_pull "$name" "$resolved"
+      ;;
+    status)
+      [ -n "$target" ] || target="opencode-project"
+      local resolved
+      resolved="$(resolve_dest "$target" "$project" "$dest")"
+      cmd_status "$resolved"
+      ;;
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      die "unknown command: $cmd (run 'skills --help')"
+      ;;
+  esac
+}
+
+main "$@"
